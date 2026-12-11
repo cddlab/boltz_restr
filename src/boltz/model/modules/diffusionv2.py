@@ -35,6 +35,16 @@ from boltz.model.modules.utils import (
 from boltz.model.potentials.potentials import get_potentials
 
 
+def _ligand_conformer_optin(feats) -> bool:
+    """True if a ligand atom opts into conformer restraints (no rgi_toolkit import)."""
+    flags = feats.get("ref_conformer_restraint")
+    if flags is None or not bool(flags.any()):
+        return False
+    ligand_tokens = feats["mol_type"][0] == const.chain_type_ids["NONPOLYMER"]
+    ligand_atoms = feats["atom_to_token"][0].float() @ ligand_tokens.float() > 0
+    return bool((flags[0].bool() & ligand_atoms).any())
+
+
 class DiffusionModule(Module):
     """Diffusion module"""
 
@@ -311,15 +321,16 @@ class AtomDiffusion(Module):
         )
 
         # RGI: build restraints ONLY when this structure carries a restraints_config
-        # (on the Record). Without it, no rgi_toolkit code runs at all, so a vanilla run
-        # is byte-for-byte upstream (matches protenix/chai/openfold-3). A fresh
-        # per-structure instance keeps batch runs from cross-contaminating.
+        # (on the Record) or a ligand opts into conformer restraints (which alone
+        # applies their defaults). Otherwise no rgi_toolkit code runs at all, so a
+        # vanilla run is byte-for-byte upstream. A fresh per-structure instance keeps
+        # batch runs from cross-contaminating; an inactive one is dropped.
         # feats["record"] is absent on the training-with-confidence path (only
         # inference/writer populate it); guard so sample() does not KeyError.
         _rec = feats.get("record")
         rc = _rec[0].restraints_config if _rec else None
         combined_restr = None
-        if rc:
+        if rc or _ligand_conformer_optin(feats):
             # Lazy import so a no-restraints run needs neither rgi_toolkit nor the adapter.
             from rgi_toolkit.boltz.adapter import BoltzFeatsAdapter
             from rgi_toolkit.combined import CombinedRestraints
@@ -330,6 +341,8 @@ class AtomDiffusion(Module):
                 nbatch=multiplicity,
                 config=rc,
             )
+            if not combined_restr.is_active():
+                combined_restr = None
 
         if steering_args is not None and (
             steering_args["fk_steering"]
